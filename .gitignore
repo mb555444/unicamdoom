@@ -1,0 +1,22 @@
+# Private material: lab notes, upstream clone, WADs, local experiments
+/private/
+
+# Build outputs & compiled binaries
+/build/
+/host/doom_x11
+*.o
+*.elf
+*.bin
+*.map
+*.err
+
+# User-supplied WADs & runtime captures (not redistributed)
+/wad/
+*.wad
+*.WAD
+*.wav
+*.ppm
+
+# Python caches
+__pycache__/
+*.pyc

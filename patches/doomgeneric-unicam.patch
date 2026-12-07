@@ -1,0 +1,696 @@
+--- a/d_iwad.c	2026-12-06 19:00:02.073139835 +0100
++++ b/d_iwad.c	2026-12-07 23:05:23.982568721 +0100
+@@ -722,6 +722,16 @@
+ 
+         iwadfile = myargv[iwadparm + 1];
+ 
++#ifdef DOOM_UNICAM
++        /* The WAD is preloaded in SDRAM (0x003D0000) and served by w_file_memory.c;
++         * there is no filesystem to search. Treat it as the shareware IWAD. */
++        if (!strcasecmp(iwadfile, "MEMWAD"))
++        {
++            *mission = IdentifyIWADByName("doom1.wad", mask);
++            return iwadfile;
++        }
++#endif
++
+         result = D_FindWADByName(iwadfile);
+ 
+         if (result == NULL)
+--- a/d_main.c	2026-12-06 19:00:02.073139835 +0100
++++ b/d_main.c	2026-12-07 23:05:24.078559763 +0100
+@@ -215,12 +215,13 @@
+ 			break;
+ 		if (automapactive)
+ 			AM_Drawer ();
+-		if (wipe || (viewheight != 200 && fullscreen) )
++		boolean is_fs = (viewheight == 200) || (screenblocks == 11);
++		if (wipe || (!is_fs && fullscreen) )
+ 			redrawsbar = true;
+ 		if (inhelpscreensstate && !inhelpscreens)
+ 			redrawsbar = true;              // just put away the help screen
+-		ST_Drawer (viewheight == 200, redrawsbar );
+-		fullscreen = viewheight == 200;
++		ST_Drawer (is_fs, redrawsbar );
++		fullscreen = is_fs;
+ 		break;
+ 
+       case GS_INTERMISSION:
+@@ -241,7 +242,9 @@
+     
+     // draw the view directly
+     if (gamestate == GS_LEVEL && !automapactive && gametic)
+-    	R_RenderPlayerView (&players[displayplayer]);
++    {
++	R_RenderPlayerView (&players[displayplayer]);
++    }
+ 
+     if (gamestate == GS_LEVEL && gametic)
+     	HU_Drawer ();
+@@ -253,19 +256,26 @@
+     // see if the border needs to be initially drawn
+     if (gamestate == GS_LEVEL && oldgamestate != GS_LEVEL)
+     {
++		extern volatile uint8_t unicam_res_mode;
+ 		viewactivestate = false;        // view was not active
+-		R_FillBackScreen ();    // draw the pattern into the back screen
++		if (unicam_res_mode == 2u)
++			memset(I_VideoBuffer, 0, SCREENWIDTH * (SCREENHEIGHT - 32));
++		else
++			R_FillBackScreen ();    // draw the pattern into the back screen
+     }
+ 
+     // see if the border needs to be updated to the screen
+-    if (gamestate == GS_LEVEL && !automapactive && scaledviewwidth != 320)
+     {
+-		if (menuactive || menuactivestate || !viewactivestate)
+-			borderdrawcount = 3;
+-		if (borderdrawcount)
++		extern volatile uint8_t unicam_res_mode;
++		if (unicam_res_mode != 2u && gamestate == GS_LEVEL && !automapactive && scaledviewwidth != 320)
+ 		{
+-			R_DrawViewBorder ();    // erase old menu stuff
+-			borderdrawcount--;
++			if (menuactive || menuactivestate || !viewactivestate)
++				borderdrawcount = 3;
++			if (borderdrawcount)
++			{
++				R_DrawViewBorder ();    // erase old menu stuff
++				borderdrawcount--;
++			}
+ 		}
+     }
+ 
+@@ -306,26 +316,31 @@
+     }
+     
+     // wipe update
+-    wipe_EndScreen(0, 0, SCREENWIDTH, SCREENHEIGHT);
++    {
++	extern volatile uint8_t unicam_in_wipe;
++	unicam_in_wipe = 1u;
++	wipe_EndScreen(0, 0, SCREENWIDTH, SCREENHEIGHT);
+ 
+-    wipestart = I_GetTime () - 1;
++	wipestart = I_GetTime () - 1;
+ 
+-    do
+-    {
+ 	do
+ 	{
+-	    nowtime = I_GetTime ();
+-	    tics = nowtime - wipestart;
+-            I_Sleep(1);
+-	} while (tics <= 0);
++		do
++		{
++			nowtime = I_GetTime ();
++			tics = nowtime - wipestart;
++			I_Sleep(1);
++		} while (tics <= 0);
+         
+-	wipestart = nowtime;
+-	done = wipe_ScreenWipe(wipe_Melt
+-			       , 0, 0, SCREENWIDTH, SCREENHEIGHT, tics);
+-	I_UpdateNoBlit ();
+-	M_Drawer ();                            // menu is drawn even on top of wipes
+-	I_FinishUpdate ();                      // page flip or blit buffer
+-    } while (!done);
++		wipestart = nowtime;
++		done = wipe_ScreenWipe(wipe_Melt
++				       , 0, 0, SCREENWIDTH, SCREENHEIGHT, tics);
++		I_UpdateNoBlit ();
++		M_Drawer ();                            // menu is drawn even on top of wipes
++		I_FinishUpdate ();                      // page flip or blit buffer
++	} while (!done);
++	unicam_in_wipe = 0u;
++    }
+ }
+ 
+ //
+@@ -1178,6 +1193,11 @@
+     DEH_printf("Z_Init: Init zone memory allocation daemon. \n");
+     Z_Init ();
+ 
++#ifdef DOOM_UNICAM
++    extern void I_AllocVideoBuffer (void);
++    I_AllocVideoBuffer ();
++#endif
++
+ #ifdef FEATURE_MULTIPLAYER
+     //!
+     // @category net
+@@ -1834,10 +1854,16 @@
+ 
+     if (gameaction != ga_loadgame )
+     {
++#ifdef DOOM_NO_DEMO
++		/* MT6261 port: skip the attract-demo loop (its maps would otherwise
++		 * have to be kept in the trimmed IWAD); start E1M1 directly. */
++		G_InitNew (startskill, startepisode, startmap);
++#else
+ 		if (autostart || netgame)
+ 			G_InitNew (startskill, startepisode, startmap);
+ 		else
+ 			D_StartTitle ();                // start up intro loop
++#endif
+     }
+ 
+     D_DoomLoop ();
+--- a/doomgeneric.c	2026-12-06 19:00:02.081139836 +0100
++++ b/doomgeneric.c	2026-12-07 23:05:23.922574319 +0100
+@@ -18,7 +18,15 @@
+ 
+ 	M_FindResponseFile();
+ 
++#ifdef DOOM_UNICAM
++	/* The UniCam port reads I_VideoBuffer directly (DG_DrawFrame
++	 * extracts/packs it over the PCMCIA FIFO); no extra DG_ScreenBuffer is needed. */
++	DG_ScreenBuffer = NULL;
++#elif defined(CMAP256)
++	DG_ScreenBuffer = malloc(DOOMGENERIC_RESX * DOOMGENERIC_RESY * sizeof(pixel_t));
++#else
+ 	DG_ScreenBuffer = malloc(DOOMGENERIC_RESX * DOOMGENERIC_RESY * 4);
++#endif
+ 
+ 	DG_Init();
+ 
+--- a/g_game.c	2026-12-06 19:00:02.085139837 +0100
++++ b/g_game.c	2026-12-07 23:05:24.238544833 +0100
+@@ -2156,6 +2156,14 @@
+     int demoversion;
+ 	 
+     gameaction = ga_nothing; 
++#ifdef DOOM_UNICAM
++    /* Support trimmed one-map WADs (E1M1 only): the shareware attract demos play
++     * other maps (demo1 wants E1M5) and a missing lump is fatal inside
++     * W_CacheLumpName -> W_GetNumForName. Skip demo playback so the attract loop
++     * cycles the title/credit/help pages safely on trimmed WADs too. */
++    (void)skill; (void)i; (void)episode; (void)map; (void)demoversion;
++    return;
++#endif
+     demobuffer = demo_p = W_CacheLumpName (defdemoname, PU_STATIC); 
+ 
+     demoversion = *demo_p++;
+--- a/i_system.c	2026-12-06 19:00:02.089139837 +0100
++++ b/i_system.c	2026-12-07 23:05:24.306538488 +0100
+@@ -130,6 +130,14 @@
+     return zonemem;
+ }
+ 
++#ifdef DOOM_UNICAM
++/* UniCam port: 2.0 MiB zone in 8 MiB SDRAM (see port/link.ld). */
++byte *I_ZoneBase (int *size)
++{
++	*size = 0x200000;		/* 2.0 MiB */
++	return (byte *)0x00180000u;
++}
++#else
+ byte *I_ZoneBase (int *size)
+ {
+     byte *zonemem;
+@@ -163,6 +171,8 @@
+     return zonemem;
+ }
+ 
++#endif /* DOOM_UNICAM */
++
+ void I_PrintBanner(char *msg)
+ {
+     int i;
+@@ -409,7 +419,13 @@
+     // game was not run from the console (and the user will
+     // therefore be unable to otherwise see the message).
+     if (exit_gui_popup && !I_ConsoleStdout())
+-#ifdef _WIN32
++#ifdef DOOM_UNICAM
++    {
++        extern void unicam_report_error(const char *msg);
++        unicam_report_error(msgbuf);
++        exit(-1);
++    }
++#elif defined(_WIN32)
+     {
+         wchar_t wmsgbuf[512];
+ 
+--- a/i_video.c	2026-12-06 19:00:02.089139837 +0100
++++ b/i_video.c	2026-12-07 23:05:24.382531396 +0100
+@@ -96,6 +96,16 @@
+ 
+ byte *I_VideoBuffer = NULL;
+ 
++// Allocate the 320x200 screen buffer.  On this port the zone is only 600 KB and
++// Doom's own allocations fragment it; a 64 KB block must therefore be grabbed
++// while the zone is still one piece, i.e. right after Z_Init (D_DoomMain calls
++// this there).  I_InitGraphics calls it too, so it is idempotent.
++void I_AllocVideoBuffer (void)
++{
++    if (I_VideoBuffer == NULL)
++        I_VideoBuffer = (byte*)Z_Malloc (SCREENWIDTH * SCREENHEIGHT, PU_STATIC, NULL);
++}
++
+ // If true, game is running as a screensaver
+ 
+ boolean screensaver_mode = false;
+@@ -286,8 +296,8 @@
+     }
+ 
+ 
+-    /* Allocate screen to draw to */
+-	I_VideoBuffer = (byte*)Z_Malloc (SCREENWIDTH * SCREENHEIGHT, PU_STATIC, NULL);  // For DOOM to draw on
++    /* Allocate screen to draw to (normally already done right after Z_Init) */
++	I_AllocVideoBuffer ();
+ 
+ 	screenvisible = true;
+ 
+@@ -324,6 +334,13 @@
+     int x_offset, y_offset, x_offset_end;
+     unsigned char *line_in, *line_out;
+ 
++#ifdef DOOM_UNICAM
++    /* The UniCam port streams I_VideoBuffer directly over the PCMCIA FIFO in
++     * DG_DrawFrame() without an intermediate DG_ScreenBuffer. */
++    DG_DrawFrame();
++    return;
++#endif
++
+     /* Offsets in case FB is bigger than DOOM */
+     /* 600 = s_Fb heigt, 200 screenheight */
+     /* 600 = s_Fb heigt, 200 screenheight */
+--- a/m_fixed.c	2026-12-06 19:00:02.089139837 +0100
++++ b/m_fixed.c	2026-12-06 19:39:43.039054397 +0100
+@@ -30,13 +30,7 @@
+ 
+ // Fixme. __USE_C_FIXED__ or something.
+ 
+-fixed_t
+-FixedMul
+-( fixed_t	a,
+-  fixed_t	b )
+-{
+-    return ((int64_t) a * (int64_t) b) >> FRACBITS;
+-}
++/* FixedMul is inline ARMv4T smull in m_fixed.h */
+ 
+ 
+ 
+--- a/m_fixed.h	2026-12-06 19:00:02.089139837 +0100
++++ b/m_fixed.h	2026-12-06 19:39:42.955051008 +0100
+@@ -1,39 +1,23 @@
+-//
+-// Copyright(C) 1993-1996 Id Software, Inc.
+-// Copyright(C) 2005-2014 Simon Howard
+-//
+-// This program is free software; you can redistribute it and/or
+-// modify it under the terms of the GNU General Public License
+-// as published by the Free Software Foundation; either version 2
+-// of the License, or (at your option) any later version.
+-//
+-// This program is distributed in the hope that it will be useful,
+-// but WITHOUT ANY WARRANTY; without even the implied warranty of
+-// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+-// GNU General Public License for more details.
+-//
+-// DESCRIPTION:
+-//	Fixed point arithemtics, implementation.
+-//
+-
+-
+ #ifndef __M_FIXED__
+ #define __M_FIXED__
+ 
++#include <stdint.h>
+ 
+-
+-
+-//
+-// Fixed point, 32bit as 16.16.
+-//
+ #define FRACBITS		16
+ #define FRACUNIT		(1<<FRACBITS)
+ 
+ typedef int fixed_t;
+ 
+-fixed_t FixedMul	(fixed_t a, fixed_t b);
+-fixed_t FixedDiv	(fixed_t a, fixed_t b);
+-
++/* ARMv4T (ARM7TDMI) single-instruction 32x32->64 signed multiply. */
++static inline fixed_t FixedMul(fixed_t a, fixed_t b)
++{
++	int lo, hi;
++	__asm__("smull %0, %1, %2, %3"
++		: "=&r"(lo), "=&r"(hi)
++		: "r"(a), "r"(b));
++	return (fixed_t)(((uint32_t)lo >> 16) | ((uint32_t)hi << 16));
++}
+ 
++fixed_t FixedDiv(fixed_t a, fixed_t b);
+ 
+ #endif
+--- a/r_draw.c	2026-12-06 19:00:02.097139838 +0100
++++ b/r_draw.c	2026-12-07 16:55:38.048007929 +0100
+@@ -36,6 +36,11 @@
+ // State.
+ #include "doomstat.h"
+ 
++/* UniCam: disable inner-loop RANGECHECK (turns column/span loops into pure SRAM leaves) */
++#undef RANGECHECK
++
++#define SRAM0_FN __attribute__((section(".sram0.text"), noinline))
++
+ 
+ // ?
+ #define MAXWIDTH			1120
+@@ -99,6 +104,7 @@
+ // Thus a special case loop for very fast rendering can
+ //  be used. It has also been used with Wolfenstein 3D.
+ // 
++SRAM0_FN
+ void R_DrawColumn (void) 
+ { 
+     int			count; 
+@@ -132,11 +138,11 @@
+     // Inner loop that does the actual texture mapping,
+     //  e.g. a DDA-lile scaling.
+     // This is as fast as it gets.
++    const byte *cmap = dc_colormap;
++    const byte *src = dc_source;
+     do 
+     {
+-	// Re-map color indices from wall texture column
+-	//  using a lighting/special effects LUT.
+-	*dest = dc_colormap[dc_source[(frac>>FRACBITS)&127]];
++	*dest = cmap[src[(frac>>FRACBITS)&127]];
+ 	
+ 	dest += SCREENWIDTH; 
+ 	frac += fracstep;
+@@ -149,6 +155,7 @@
+ // UNUSED.
+ // Loop unrolled.
+ #if 0
++SRAM0_FN
+ void R_DrawColumn (void) 
+ { 
+     int			count; 
+@@ -205,49 +212,42 @@
+ #endif
+ 
+ 
++__attribute__((noinline, optimize("O2")))
+ void R_DrawColumnLow (void) 
+ { 
+-    int			count; 
++    int			yl, yh; 
+     byte*		dest; 
+-    byte*		dest2;
+     fixed_t		frac;
+-    fixed_t		fracstep;	 
++    fixed_t		fracstep;
+     int                 x;
+  
+-    count = dc_yh - dc_yl; 
++    yl = dc_yl;
++    yh = dc_yh;
+ 
+-    // Zero length.
+-    if (count < 0) 
++    if (yh < yl) 
+ 	return; 
+ 				 
+-#ifdef RANGECHECK 
+-    if ((unsigned)dc_x >= SCREENWIDTH
+-	|| dc_yl < 0
+-	|| dc_yh >= SCREENHEIGHT)
+-    {
+-	
+-	I_Error ("R_DrawColumn: %i to %i at %i", dc_yl, dc_yh, dc_x);
+-    }
+-    //	dccount++; 
+-#endif 
+-    // Blocky mode, need to multiply by 2.
+     x = dc_x << 1;
+-    
+-    dest = ylookup[dc_yl] + columnofs[x];
+-    dest2 = ylookup[dc_yl] + columnofs[x+1];
+-    
++    dest = ylookup[yl] + columnofs[x];
+     fracstep = dc_iscale; 
+-    frac = dc_texturemid + (dc_yl-centery)*fracstep;
++    frac = dc_texturemid + (yl-centery)*fracstep;
+     
+-    do 
+-    {
+-	// Hack. Does not work corretly.
+-	*dest2 = *dest = dc_colormap[dc_source[(frac>>FRACBITS)&127]];
++    const byte *cmap = dc_colormap;
++    const byte *src = dc_source;
++    do {
++	uint32_t p = cmap[src[(frac>>FRACBITS)&127]];
++	uint32_t pp = p | (p << 8);
++	*(uint16_t *)dest = (uint16_t)pp;
++	if (!(yl & 1) && yl < yh) {
++	    *(uint16_t *)(dest + SCREENWIDTH) = (uint16_t)pp;
++	    dest += SCREENWIDTH;
++	    frac += fracstep;
++	    yl++;
++	}
+ 	dest += SCREENWIDTH;
+-	dest2 += SCREENWIDTH;
+-	frac += fracstep; 
+-
+-    } while (count--);
++	frac += fracstep;
++	yl++;
++    } while (yl <= yh);
+ }
+ 
+ 
+@@ -587,6 +587,7 @@
+ 
+ //
+ // Draws the actual span.
++SRAM0_FN
+ void R_DrawSpan (void) 
+ { 
+     unsigned int position, step;
+@@ -622,16 +623,15 @@
+     // We do not check for zero spans here?
+     count = ds_x2 - ds_x1;
+ 
++    const byte *cmap = ds_colormap;
++    const byte *src = ds_source;
+     do
+     {
+-	// Calculate current texture index in u,v.
+         ytemp = (position >> 4) & 0x0fc0;
+         xtemp = (position >> 26);
+         spot = xtemp | ytemp;
+ 
+-	// Lookup pixel from flat texture tile,
+-	//  re-index using light/colormap.
+-	*dest++ = ds_colormap[ds_source[spot]];
++	*dest++ = cmap[src[spot]];
+ 
+         position += step;
+ 
+@@ -643,6 +643,7 @@
+ // UNUSED.
+ // Loop unrolled by 4.
+ #if 0
++SRAM0_FN
+ void R_DrawSpan (void) 
+ { 
+     unsigned	position, step;
+@@ -716,6 +717,7 @@
+ //
+ // Again..
+ //
++__attribute__((noinline, optimize("Os")))
+ void R_DrawSpanLow (void)
+ {
+     unsigned int position, step;
+@@ -749,17 +751,19 @@
+ 
+     dest = ylookup[ds_y] + columnofs[ds_x1];
+ 
++    const byte *cmap = ds_colormap;
++    const byte *src = ds_source;
+     do
+     {
+-	// Calculate current texture index in u,v.
+         ytemp = (position >> 4) & 0x0fc0;
+         xtemp = (position >> 26);
+         spot = xtemp | ytemp;
+ 
+-	// Lowres/blocky mode does it twice,
+-	//  while scale is adjusted appropriately.
+-	*dest++ = ds_colormap[ds_source[spot]];
+-	*dest++ = ds_colormap[ds_source[spot]];
++	{
++	    uint16_t p = cmap[src[spot]];
++	    *(uint16_t *)dest = p | (p << 8);
++	    dest += 2;
++	}
+ 
+ 	position += step;
+ 
+@@ -779,6 +783,17 @@
+   int		height ) 
+ { 
+     int		i; 
++    extern volatile uint8_t unicam_res_mode;
++
++    if (unicam_res_mode == 2u) {
++	viewwindowx = 0;
++	viewwindowy = 0;
++	for (i = 0; i < width; i++)
++	    columnofs[i] = i;
++	for (i = 0; i < height; i++)
++	    ylookup[i] = I_VideoBuffer + i * SCREENWIDTH;
++	return;
++    } 
+ 
+     // Handle resize,
+     //  e.g. smaller view windows
+--- a/r_main.c	2026-12-06 19:00:02.097139838 +0100
++++ b/r_main.c	2026-12-07 16:54:55.020006372 +0100
+@@ -661,6 +661,8 @@
+ }
+ 
+ 
++extern volatile uint8_t unicam_res_mode;
++
+ //
+ // R_ExecuteSetViewSize
+ //
+@@ -675,7 +677,22 @@
+ 
+     setsizeneeded = false;
+ 
+-    if (setblocks == 11)
++    if (unicam_res_mode == 2u)
++    {
++	if (setblocks == 11)
++	{
++	    scaledviewwidth = 240;
++	    viewheight = 150;
++	}
++	else
++	{
++	    scaledviewwidth = (setblocks * 240) / 10;
++	    if (scaledviewwidth > 240) scaledviewwidth = 240;
++	    viewheight = ((setblocks * 126) / 10) & ~1;
++	    if (viewheight > 126) viewheight = 126;
++	}
++    }
++    else if (setblocks == 11)
+     {
+ 	scaledviewwidth = SCREENWIDTH;
+ 	viewheight = SCREENHEIGHT;
+@@ -774,6 +791,7 @@
+     // viewwidth / viewheight / detailLevel are set by the defaults
+     printf (".");
+ 
++    detailLevel = 0;
+     R_SetViewSize (screenblocks, detailLevel);
+     R_InitPlanes ();
+     printf (".");
+--- a/r_plane.c	2026-12-06 19:00:02.097139838 +0100
++++ b/r_plane.c	2026-12-07 16:54:55.144006384 +0100
+@@ -32,6 +32,9 @@
+ #include "r_local.h"
+ #include "r_sky.h"
+ 
++#undef RANGECHECK
++extern volatile uint8_t unicam_res_mode;
++
+ 
+ 
+ planefunction_t		floorfunc;
+@@ -131,6 +134,9 @@
+     }
+ #endif
+ 
++    if (unicam_res_mode == 1u && detailshift && ((y + viewwindowy) & 1))
++	return;
++
+     if (planeheight != cachedheight[y])
+     {
+ 	cachedheight[y] = planeheight;
+--- a/s_sound.c	2026-12-06 19:00:02.101139839 +0100
++++ b/s_sound.c	2026-12-07 23:05:24.438526170 +0100
+@@ -634,7 +634,18 @@
+     if (!music->lumpnum)
+     {
+         M_snprintf(namebuf, sizeof(namebuf), "d_%s", DEH_String(music->name));
++#ifdef DOOM_UNICAM
++        /* Optional trimmed WADs may omit music lumps; treat a missing d_* lump
++         * as silence rather than a fatal W_GetNumForName error. */
++        music->lumpnum = W_CheckNumForName(namebuf);
++        if (music->lumpnum < 0)
++        {
++            music->lumpnum = 0;
++            return;
++        }
++#else
+         music->lumpnum = W_GetNumForName(namebuf);
++#endif
+     }
+ 
+     music->data = W_CacheLumpNum(music->lumpnum, PU_STATIC);
+--- a/z_zone.c	2026-12-06 19:00:02.105139839 +0100
++++ b/z_zone.c	2026-12-07 23:05:24.490521318 +0100
+@@ -175,6 +175,12 @@
+ 
+ 
+ //
++#ifdef DOOM_UNICAM
++int z_line_last = 0;
++#define Z_LINE_LAST z_line_last
++#undef Z_Malloc
++#endif
++
+ // Z_Malloc
+ // You can pass a NULL user if the tag is < PU_PURGELEVEL.
+ //
+@@ -219,7 +225,22 @@
+         if (rover == start)
+         {
+             // scanned all the way around the list
++#ifdef DOOM_UNICAM
++            {
++                int freeb = 0;
++                memblock_t *b = mainzone->blocklist.next;
++                while (b != &mainzone->blocklist)
++                {
++                    if (b->tag == PU_FREE)
++                        freeb += b->size & ~1;
++                    b = b->next;
++                }
++                I_Error ("Z_Malloc: failed on %i bytes (zone %i, free %i) [caller line %i]",
++                         size, mainzone->size, freeb, Z_LINE_LAST);
++            }
++#else
+             I_Error ("Z_Malloc: failed on allocation of %i bytes", size);
++#endif
+         }
+ 	
+         if (rover->tag != PU_FREE)
+--- a/z_zone.h	2026-12-06 19:00:02.105139839 +0100
++++ b/z_zone.h	2026-12-07 23:05:24.622509001 +0100
+@@ -52,6 +52,15 @@
+ 
+ void	Z_Init (void);
+ void*	Z_Malloc (int size, int tag, void *ptr);
++
++#ifdef DOOM_UNICAM
++/* Diagnostics: record the requesting source line for the last zone request. */
++extern int z_line_last;
++#define Z_Malloc(size, tag, ptr) (z_line_last = __LINE__, Z_Malloc(size, tag, ptr))
++#define Z_LINE_LAST z_line_last
++#else
++#define Z_LINE_LAST 0
++#endif
+ void    Z_Free (void *ptr);
+ void    Z_FreeTags (int lowtag, int hightag);
+ void    Z_DumpHeap (int lowtag, int hightag);
